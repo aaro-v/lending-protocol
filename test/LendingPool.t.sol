@@ -44,6 +44,54 @@ contract LendingPoolTest is Test {
         usd.approve(address(pool), type(uint256).max);
     }
 
+    function test_OnlyOwnerCanPause() public {
+        vm.prank(lender);
+        vm.expectRevert(abi.encodeWithSelector(LendingPool.NotOwner.selector));
+        pool.setPaused(true);
+
+        pool.setPaused(true);
+        assertTrue(pool.paused());
+    }
+
+    function test_PauseBlocksUserActions() public {
+        pool.setPaused(true);
+
+        vm.prank(lender);
+        vm.expectRevert(abi.encodeWithSelector(LendingPool.Paused.selector));
+        pool.supply(1e18);
+
+        vm.prank(borrower);
+        vm.expectRevert(abi.encodeWithSelector(LendingPool.Paused.selector));
+        pool.depositCollateral(1e18);
+    }
+
+    function test_GetAccountDataMatchesViews() public {
+        vm.prank(lender);
+        pool.supply(100_000e18);
+
+        vm.prank(borrower);
+        pool.depositCollateral(1e18);
+
+        vm.prank(borrower);
+        pool.borrow(1500e18);
+
+        (
+            uint256 collateralAmount,
+            uint256 debtAmount,
+            uint256 collateralValue1e18,
+            uint256 debtValue1e18,
+            uint256 maxBorrowValue1e18,
+            uint256 healthFactor1e18
+        ) = pool.getAccountData(borrower);
+
+        assertEq(collateralAmount, pool.collateralOf(borrower));
+        assertEq(debtAmount, pool.debtOf(borrower));
+        assertEq(collateralValue1e18, pool.collateralValue(borrower));
+        assertEq(debtValue1e18, pool.debtValue(borrower));
+        assertEq(maxBorrowValue1e18, pool.maxBorrowValue(borrower));
+        assertEq(healthFactor1e18, pool.healthFactor(borrower));
+    }
+
     function test_SupplyAndWithdraw() public {
         vm.prank(lender);
         pool.supply(10_000e18);

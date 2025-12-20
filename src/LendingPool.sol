@@ -14,6 +14,9 @@ contract LendingPool {
     error Undercollateralized();
     error NotLiquidatable();
     error OraclePriceMissing();
+    error NotOwner();
+    error Paused();
+    error ZeroAddress();
 
     event Supply(address indexed user, uint256 amount);
     event WithdrawSupply(address indexed user, uint256 amount);
@@ -22,6 +25,8 @@ contract LendingPool {
     event Borrow(address indexed user, uint256 amount);
     event Repay(address indexed user, uint256 amount);
     event Liquidate(address indexed liquidator, address indexed user, uint256 repaid, uint256 collateralSeized);
+    event OwnershipTransferred(address indexed previousOwner, address indexed newOwner);
+    event PausedStateChanged(bool isPaused);
 
     IERC20 public immutable borrowToken;
     IERC20 public immutable collateralToken;
@@ -39,6 +44,9 @@ contract LendingPool {
     mapping(address => uint256) public debtOf;
     uint256 public totalDebt;
 
+    address public owner;
+    bool public paused;
+
     uint256 private locked = 1;
 
     modifier nonReentrant() {
@@ -48,12 +56,36 @@ contract LendingPool {
         locked = 1;
     }
 
+    modifier onlyOwner() {
+        if (msg.sender != owner) revert NotOwner();
+        _;
+    }
+
+    modifier whenNotPaused() {
+        if (paused) revert Paused();
+        _;
+    }
+
     constructor(address borrowToken_, address collateralToken_, address oracle_) {
         borrowToken = IERC20(borrowToken_);
         collateralToken = IERC20(collateralToken_);
         oracle = IPriceOracle(oracle_);
         borrowDecimals = IERC20(borrowToken_).decimals();
         collateralDecimals = IERC20(collateralToken_).decimals();
+
+        owner = msg.sender;
+        emit OwnershipTransferred(address(0), msg.sender);
+    }
+
+    function transferOwnership(address newOwner) external onlyOwner {
+        if (newOwner == address(0)) revert ZeroAddress();
+        emit OwnershipTransferred(owner, newOwner);
+        owner = newOwner;
+    }
+
+    function setPaused(bool isPaused) external onlyOwner {
+        paused = isPaused;
+        emit PausedStateChanged(isPaused);
     }
 
     function availableLiquidity() public view returns (uint256) {
@@ -83,14 +115,36 @@ contract LendingPool {
         return (cv * LIQUIDATION_THRESHOLD_BPS * 1e18) / (10_000 * dv);
     }
 
-    function supply(uint256 amount) external nonReentrant {
+    function getAccountData(address user)
+        external
+        view
+        returns (
+            uint256 collateralAmount,
+            uint256 debtAmount,
+            uint256 collateralValue1e18,
+            uint256 debtValue1e18,
+            uint256 maxBorrowValue1e18,
+            uint256 healthFactor1e18
+        )
+    {
+        collateralAmount = collateralOf[user];
+        debtAmount = debtOf[user];
+        collateralValue1e18 = collateralValue(user);
+        debtValue1e18 = debtValue(user);
+        maxBorrowValue1e18 = (collateralValue1e18 * LTV_BPS) / 10_000;
+        healthFactor1e18 = debtValue1e18 == 0
+            ? type(uint256).max
+            : (collateralValue1e18 * LIQUIDATION_THRESHOLD_BPS * 1e18) / (10_000 * debtValue1e18);
+    }
+
+    function supply(uint256 amount) external nonReentrant whenNotPaused {
         if (amount == 0) revert ZeroAmount();
         suppliedBorrow[msg.sender] += amount;
         borrowToken.safeTransferFrom(msg.sender, address(this), amount);
         emit Supply(msg.sender, amount);
     }
 
-    function withdrawSupply(uint256 amount) external nonReentrant {
+    function withdrawSupply(uint256 amount) external nonReentrant whenNotPaused {
         if (amount == 0) revert ZeroAmount();
         if (amount > suppliedBorrow[msg.sender]) revert InsufficientBalance();
         if (amount > availableLiquidity()) revert InsufficientLiquidity();
@@ -100,14 +154,14 @@ contract LendingPool {
         emit WithdrawSupply(msg.sender, amount);
     }
 
-    function depositCollateral(uint256 amount) external nonReentrant {
+    function depositCollateral(uint256 amount) external nonReentrant whenNotPaused {
         if (amount == 0) revert ZeroAmount();
         collateralOf[msg.sender] += amount;
         collateralToken.safeTransferFrom(msg.sender, address(this), amount);
         emit DepositCollateral(msg.sender, amount);
     }
 
-    function withdrawCollateral(uint256 amount) external nonReentrant {
+    function withdrawCollateral(uint256 amount) external nonReentrant whenNotPaused {
         if (amount == 0) revert ZeroAmount();
         if (amount > collateralOf[msg.sender]) revert InsufficientBalance();
 
@@ -121,7 +175,7 @@ contract LendingPool {
         emit WithdrawCollateral(msg.sender, amount);
     }
 
-    function borrow(uint256 amount) external nonReentrant {
+    function borrow(uint256 amount) external nonReentrant whenNotPaused {
         if (amount == 0) revert ZeroAmount();
         if (amount > availableLiquidity()) revert InsufficientLiquidity();
 
@@ -137,7 +191,7 @@ contract LendingPool {
         emit Borrow(msg.sender, amount);
     }
 
-    function repay(uint256 amount) external nonReentrant returns (uint256 repaid) {
+    function repay(uint256 amount) external nonReentrant whenNotPaused returns (uint256 repaid) {
         if (amount == 0) revert ZeroAmount();
         uint256 debt = debtOf[msg.sender];
         repaid = amount > debt ? debt : amount;
@@ -148,7 +202,12 @@ contract LendingPool {
         emit Repay(msg.sender, repaid);
     }
 
-    function liquidate(address user, uint256 repayAmount) external nonReentrant returns (uint256 repaid, uint256 collateralSeized) {
+    function liquidate(address user, uint256 repayAmount)
+        external
+        nonReentrant
+        whenNotPaused
+        returns (uint256 repaid, uint256 collateralSeized)
+    {
         if (repayAmount == 0) revert ZeroAmount();
         if (!_isLiquidatable(user)) revert NotLiquidatable();
 
